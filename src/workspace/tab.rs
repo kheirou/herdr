@@ -431,6 +431,39 @@ impl Tab {
         self.detach_pane(pane_id)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn from_runtime(
+        number: usize,
+        pane_id: PaneId,
+        initial_cwd: PathBuf,
+        runtime: TerminalRuntime,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+    ) -> (Self, TerminalState, TerminalRuntime) {
+        let terminal_id = TerminalId::alloc();
+        let terminal = TerminalState::new(terminal_id.clone(), initial_cwd);
+        let mut panes = HashMap::new();
+        panes.insert(pane_id, PaneState::new(terminal_id));
+        (
+            Self {
+                custom_name: None,
+                number,
+                root_pane: pane_id,
+                layout: TileLayout::from_saved(Node::Pane(pane_id), pane_id),
+                panes,
+                #[cfg(test)]
+                runtimes: HashMap::new(),
+                zoomed: false,
+                events,
+                render_notify,
+                render_dirty,
+            },
+            terminal,
+            runtime,
+        )
+    }
+
     pub(crate) fn from_existing_pane(
         number: usize,
         custom_name: Option<String>,

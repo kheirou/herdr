@@ -459,6 +459,47 @@ impl Workspace {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn peek_new_tab_identity(&self) -> (String, String, String) {
+        (
+            self.id.clone(),
+            public_tab_id_for_number(&self.id, self.next_public_tab_number),
+            public_pane_id_for_number(&self.id, self.next_public_pane_number),
+        )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn create_tab_from_runtime(
+        &mut self,
+        pane_id: PaneId,
+        cwd: PathBuf,
+        runtime: TerminalRuntime,
+    ) -> std::io::Result<(usize, TerminalState, TerminalRuntime)> {
+        let Some(active_tab) = self.active_tab() else {
+            return Err(std::io::Error::other(
+                "workspace must always have at least one tab",
+            ));
+        };
+        let events = active_tab.events.clone();
+        let render_notify = active_tab.render_notify.clone();
+        let render_dirty = active_tab.render_dirty.clone();
+        let number = self.next_public_tab_number;
+        self.next_public_tab_number += 1;
+        let pane_number = self.next_public_pane_number;
+        let (tab, terminal, runtime) = Tab::from_runtime(
+            number,
+            pane_id,
+            cwd,
+            runtime,
+            events,
+            render_notify,
+            render_dirty,
+        );
+        self.register_new_pane_with_number(tab.root_pane, pane_number);
+        self.tabs.push(tab);
+        Ok((self.tabs.len() - 1, terminal, runtime))
+    }
+
     pub fn create_tab(
         &mut self,
         rows: u16,

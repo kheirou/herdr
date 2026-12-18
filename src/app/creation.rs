@@ -157,7 +157,64 @@ impl App {
             self.state.mode = Mode::Terminal;
         }
         self.schedule_session_save();
+        self.ensure_warm_shell();
         Ok(idx)
+    }
+
+    pub(crate) fn ensure_warm_shell(&self) {
+        #[cfg(windows)]
+        {
+            let (rows, cols) = self.state.new_pane_size(crate::ui::NewPanePlacement::Alone);
+            self.warm_shells
+                .ensure_warming(super::warm_shell::WarmShellRequest {
+                    spec: super::warm_shell::WarmShellSpec {
+                        default_shell: self.state.default_shell.clone(),
+                        shell_mode: self.state.shell_mode,
+                        scrollback_limit_bytes: self.state.pane_scrollback_limit_bytes,
+                    },
+                    rows,
+                    cols,
+                    host_terminal_theme: self.state.host_terminal_theme,
+                    host_terminal_appearance: self.pane_host_terminal_appearance(),
+                    events: self.event_tx.clone(),
+                    render_notify: self.render_notify.clone(),
+                    render_dirty: self.render_dirty.clone(),
+                });
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn claim_warm_shell_for_tab(
+        &self,
+        rows: u16,
+        cols: u16,
+        cwd: PathBuf,
+        workspace_id: String,
+        tab_id: String,
+        pane_id: String,
+    ) -> Option<(crate::layout::PaneId, crate::terminal::TerminalRuntime)> {
+        let spec = super::warm_shell::WarmShellSpec {
+            default_shell: self.state.default_shell.clone(),
+            shell_mode: self.state.shell_mode,
+            scrollback_limit_bytes: self.state.pane_scrollback_limit_bytes,
+        };
+        self.warm_shells.claim(
+            &spec,
+            rows,
+            cols,
+            self.state.host_terminal_theme,
+            self.pane_host_terminal_appearance(),
+            crate::platform::WarmShellActivation {
+                cwd,
+                workspace_id,
+                tab_id,
+                pane_id,
+            },
+        )
+    }
+
+    pub(crate) fn shutdown_warm_shells(&self) {
+        self.warm_shells.shutdown();
     }
 
     pub(super) fn collect_panes_for_workspace(
@@ -246,13 +303,13 @@ impl App {
         self.emit_layout_updated_event(ws_idx, 0);
     }
 
-    pub(crate) fn emit_tab_created_events(&mut self, ws_idx: usize, tab_idx: usize) {
-        let Some(tab) = self.tab_info(ws_idx, tab_idx) else {
-            return;
-        };
-        let Some(root_pane) = self.root_pane_info(ws_idx, tab_idx) else {
-            return;
-        };
+    pub(super) fn emit_tab_created_events_with_info(
+        &mut self,
+        ws_idx: usize,
+        tab_idx: usize,
+        tab: crate::api::schema::TabInfo,
+        root_pane: crate::api::schema::PaneInfo,
+    ) {
         self.emit_tab_and_pane_created_events(tab, root_pane);
         self.emit_layout_updated_event(ws_idx, tab_idx);
     }
@@ -283,6 +340,7 @@ impl App {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn tab_created_result(
         &self,
         ws_idx: usize,

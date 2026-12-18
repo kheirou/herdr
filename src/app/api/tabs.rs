@@ -74,6 +74,51 @@ impl App {
             Ok(env) => env,
             Err((code, message)) => return encode_error(id, &code, message),
         };
+        #[cfg(windows)]
+        let warm_runtime = if extra_env.is_empty() {
+            self.state
+                .workspaces
+                .get(ws_idx)
+                .map(crate::workspace::Workspace::peek_new_tab_identity)
+                .and_then(|(workspace_id, tab_id, pane_id)| {
+                    self.claim_warm_shell_for_tab(
+                        rows,
+                        cols,
+                        cwd.clone(),
+                        workspace_id,
+                        tab_id,
+                        pane_id,
+                    )
+                })
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let result = if let Some((pane_id, runtime)) = warm_runtime {
+            self.state
+                .workspaces
+                .get_mut(ws_idx)
+                .ok_or_else(|| std::io::Error::other("workspace disappeared"))
+                .and_then(|ws| ws.create_tab_from_runtime(pane_id, cwd, runtime))
+        } else {
+            self.state
+                .workspaces
+                .get_mut(ws_idx)
+                .ok_or_else(|| std::io::Error::other("workspace disappeared"))
+                .and_then(|ws| {
+                    ws.create_tab(
+                        rows,
+                        cols,
+                        cwd,
+                        scrollback_limit_bytes,
+                        host_terminal_theme,
+                        host_terminal_appearance,
+                        crate::pane::PaneShellConfig::new(&default_shell, self.state.shell_mode),
+                        extra_env,
+                    )
+                })
+        };
+        #[cfg(not(windows))]
         let result = self
             .state
             .workspaces
@@ -118,12 +163,20 @@ impl App {
                     self.state.mode = Mode::Terminal;
                 }
                 self.schedule_session_save();
-                self.emit_tab_created_events(ws_idx, tab_idx);
-                encode_success(
-                    id,
-                    self.tab_created_result(ws_idx, tab_idx)
-                        .expect("new tab should produce a complete create response"),
-                )
+                self.ensure_warm_shell();
+                let tab = self
+                    .tab_info(ws_idx, tab_idx)
+                    .expect("new tab should produce tab info");
+                let root_pane = self
+                    .root_pane_info(ws_idx, tab_idx)
+                    .expect("new tab should produce root pane info");
+                self.emit_tab_created_events_with_info(
+                    ws_idx,
+                    tab_idx,
+                    tab.clone(),
+                    root_pane.clone(),
+                );
+                encode_success(id, ResponseResult::TabCreated { tab, root_pane })
             }
             Err(err) => encode_error(id, "tab_create_failed", err.to_string()),
         }

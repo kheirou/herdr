@@ -90,6 +90,17 @@ fn correlate_response_id(response: String, request_id: &str) -> String {
     serde_json::to_string(&value).unwrap_or(response)
 }
 
+pub(crate) fn response_chunks(response: String, request_id: &str) -> Vec<Vec<u8>> {
+    let response = correlate_response_id(response, request_id).into_bytes();
+    if response.is_empty() {
+        return vec![Vec::new()];
+    }
+    response
+        .chunks(ENDPOINT_RESPONSE_CHUNK_BYTES)
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
 pub(crate) fn spawn_response_waiter(
     client_id: u64,
     boot_id: String,
@@ -107,28 +118,16 @@ pub(crate) fn spawn_response_waiter(
                     "endpoint command ended without a response",
                 )
             });
-            let response = correlate_response_id(response, &request_id).into_bytes();
-            if response.is_empty() {
-                let _ = server_event_tx.blocking_send(
-                    ServerEvent::ClientShellEndpointResponseChunkReady {
-                        client_id,
-                        boot_id,
-                        request_id,
-                        final_chunk: true,
-                        data: Vec::new(),
-                    },
-                );
-                return;
-            }
-            let chunk_count = response.len().div_ceil(ENDPOINT_RESPONSE_CHUNK_BYTES);
-            for (index, chunk) in response.chunks(ENDPOINT_RESPONSE_CHUNK_BYTES).enumerate() {
+            let chunks = response_chunks(response, &request_id);
+            let chunk_count = chunks.len();
+            for (index, chunk) in chunks.into_iter().enumerate() {
                 if server_event_tx
                     .blocking_send(ServerEvent::ClientShellEndpointResponseChunkReady {
                         client_id,
                         boot_id: boot_id.clone(),
                         request_id: request_id.clone(),
                         final_chunk: index + 1 == chunk_count,
-                        data: chunk.to_vec(),
+                        data: chunk,
                     })
                     .is_err()
                 {

@@ -82,22 +82,6 @@ impl HeadlessServer {
         );
         request.id = api_request_id.clone();
         let (respond_to, response_rx) = std::sync::mpsc::channel();
-        if let Err(err) = crate::server::client_commands::spawn_response_waiter(
-            client_id,
-            boot_id.clone(),
-            request_id.clone(),
-            response_rx,
-            self.server_event_tx.clone(),
-        ) {
-            let message = crate::server::client_commands::error_message(
-                boot_id,
-                request_id,
-                "server_unavailable",
-                format!("failed to start endpoint response bridge: {err}"),
-            );
-            self.send_to_client(client_id, message);
-            return false;
-        }
         if let Some(client) = self.clients.get_mut(&client_id) {
             client.shell_endpoint_command_in_flight = true;
             // A later source restore has a new projection revision. Keep this request's lease
@@ -120,7 +104,7 @@ impl HeadlessServer {
             client.shell_deferred_navigation_response = deferred_navigation.then(Vec::new);
         }
         let foreground_changed = self.promote_client_to_foreground(client_id);
-        foreground_changed
+        let changed = foreground_changed
             | self.handle_client_shell_api_request(
                 client_id,
                 api::ApiRequestMessage {
@@ -128,6 +112,94 @@ impl HeadlessServer {
                     respond_to,
                     response_write_complete: None,
                 },
-            )
+            );
+        // Synchronous commands (the common case, including tab.create) already wrote their
+        // response; enqueue chunks directly onto server_event_tx instead of spawning a thread.
+        match response_rx.try_recv() {
+            Ok(response) => {
+                self.enqueue_immediate_client_shell_endpoint_response(
+                    client_id, boot_id, request_id, response,
+                );
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let response = crate::server::client_commands::error_response(
+                    request_id.clone(),
+                    "server_unavailable",
+                    "endpoint command ended without a response",
+                );
+                self.enqueue_immediate_client_shell_endpoint_response(
+                    client_id, boot_id, request_id, response,
+                );
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if let Err(err) = crate::server::client_commands::spawn_response_waiter(
+                    client_id,
+                    boot_id.clone(),
+                    request_id.clone(),
+                    response_rx,
+                    self.server_event_tx.clone(),
+                ) {
+                    let response = crate::server::client_commands::error_response(
+                        request_id.clone(),
+                        "server_unavailable",
+                        format!("failed to start endpoint response bridge: {err}"),
+                    );
+                    self.enqueue_immediate_client_shell_endpoint_response(
+                        client_id, boot_id, request_id, response,
+                    );
+                }
+            }
+        }
+        changed
+    }
+
+    fn enqueue_immediate_client_shell_endpoint_response(
+        &self,
+        client_id: u64,
+        boot_id: String,
+        request_id: String,
+        response: String,
+    ) {
+        let chunks = crate::server::client_commands::response_chunks(response, &request_id);
+        let chunk_count = chunks.len();
+        let mut remaining = chunks.into_iter().enumerate().peekable();
+        while let Some((index, chunk)) = remaining.next() {
+            let event = ServerEvent::ClientShellEndpointResponseChunkReady {
+                client_id,
+                boot_id: boot_id.clone(),
+                request_id: request_id.clone(),
+                final_chunk: index + 1 == chunk_count,
+                data: chunk,
+            };
+            match self.server_event_tx.try_send(event) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(first_unsent)) => {
+                    let tx = self.server_event_tx.clone();
+                    let rest: Vec<_> = std::iter::once(first_unsent)
+                        .chain(remaining.map(|(i, data)| {
+                            ServerEvent::ClientShellEndpointResponseChunkReady {
+                                client_id,
+                                boot_id: boot_id.clone(),
+                                request_id: request_id.clone(),
+                                final_chunk: i + 1 == chunk_count,
+                                data,
+                            }
+                        }))
+                        .collect();
+                    let _ = crate::thread_spawn::spawn_named(
+                        "herdr-client-endpoint-response",
+                        move || {
+                            for event in rest {
+                                if tx.blocking_send(event).is_err() {
+                                    break;
+                                }
+                            }
+                        },
+                    );
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+            }
+        }
     }
 }

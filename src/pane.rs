@@ -2151,6 +2151,54 @@ fn pane_shell_command_builder_for_target(
     Ok(cmd)
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn windows_warm_powershell_command(pipe_name: &str) -> String {
+    debug_assert!(!pipe_name.contains('\'') && !pipe_name.contains('"'));
+    format!(
+        "{WINDOWS_POWERSHELL_SHELL_INTEGRATION_COMMAND}; & {{ \
+            $p = [System.IO.Pipes.NamedPipeClientStream]::new('.', '{pipe_name}', [System.IO.Pipes.PipeDirection]::In); \
+            try {{ \
+                $p.Connect(); \
+                $r = [System.IO.StreamReader]::new($p, [System.Text.Encoding]::UTF8); \
+                $d = $r.ReadToEnd(); \
+                $r.Dispose() \
+            }} catch {{ exit 0 }} finally {{ $p.Dispose() }}; \
+            if ([string]::IsNullOrEmpty($d)) {{ exit 0 }}; \
+            $lines = $d.Split([char]10); \
+            $cwd = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($lines[0])); \
+            for ($i = 1; $i -lt $lines.Length; $i++) {{ \
+                if ($lines[$i].Length -eq 0) {{ continue }}; \
+                $kv = $lines[$i].Split([char]58); \
+                if ($kv.Length -eq 2) {{ \
+                    $k = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($kv[0])); \
+                    $v = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($kv[1])); \
+                    [Environment]::SetEnvironmentVariable($k, $v) \
+                }} \
+            }}; \
+            try {{ Set-Location -LiteralPath $cwd -ErrorAction Stop; [Environment]::CurrentDirectory = $cwd }} catch {{}}; \
+            $global:LASTEXITCODE = 0 \
+        }}"
+    )
+}
+
+#[cfg(windows)]
+fn pane_warm_powershell_command_builder(
+    shell_config: PaneShellConfig<'_>,
+    pipe_name: &str,
+) -> io::Result<CommandBuilder> {
+    if !uses_windows_powershell_pane_shell(shell_config) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "warm shell standby requires Windows PowerShell",
+        ));
+    }
+    let shell = pane_shell(shell_config.default_shell);
+    let mut cmd = CommandBuilder::new(&shell);
+    let command = windows_warm_powershell_command(pipe_name);
+    cmd.args(["-NoExit", "-Command", command.as_str()]);
+    Ok(cmd)
+}
+
 fn pane_shell_command_builder(shell_config: PaneShellConfig<'_>) -> io::Result<CommandBuilder> {
     pane_shell_command_builder_for_target(shell_config, ShellLaunchTarget::current())
 }
@@ -2408,6 +2456,48 @@ impl PaneRuntime {
                 detected_agent: None,
                 history_ansi: initial_history_ansi,
                 windows_powershell_prompt_cwd_reporting,
+            },
+            AgentDetection::Enabled,
+        )
+    }
+
+    // Standby shell construction mirrors normal shell spawning plus the activation pipe name.
+    #[cfg(windows)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_warm_powershell(
+        pane_id: PaneId,
+        rows: u16,
+        cols: u16,
+        cwd: std::path::PathBuf,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        shell_config: PaneShellConfig<'_>,
+        pipe_name: &str,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+    ) -> std::io::Result<Self> {
+        let mut cmd = pane_warm_powershell_command_builder(shell_config, pipe_name)?;
+        cmd.cwd(crate::platform::normalize_cwd_for_launch(&cwd));
+        apply_pane_terminal_env(&mut cmd);
+        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default());
+        Self::spawn_command_builder(
+            pane_id,
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            events,
+            render_notify,
+            render_dirty,
+            cmd,
+            "failed to spawn warm standby shell",
+            SpawnInitialState {
+                detected_agent: None,
+                history_ansi: None,
+                windows_powershell_prompt_cwd_reporting: true,
             },
             AgentDetection::Enabled,
         )
@@ -3844,6 +3934,23 @@ impl PaneRuntime {
         (pid > 0).then_some(pid)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn is_alive(&self) -> bool {
+        !self
+            .child_wait_completed
+            .as_ref()
+            .is_some_and(|completed| completed.load(Ordering::Acquire))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn seed_reported_cwd(&self, cwd: std::path::PathBuf) {
+        if let Some(cwd) = usable_reported_cwd(cwd) {
+            if let Ok(mut current) = self.reported_cwd.lock() {
+                *current = Some(cwd);
+            }
+        }
+    }
+
     pub fn follow_cwd(&self) -> Option<std::path::PathBuf> {
         #[cfg(unix)]
         {
@@ -4954,6 +5061,17 @@ mod tests {
                 "shell {shell:?}"
             );
         }
+    }
+
+    #[test]
+    fn windows_warm_powershell_command_avoids_double_quotes_and_embeds_pipe() {
+        let command = windows_warm_powershell_command("herdr-warm-1-2-3");
+        assert!(
+            !command.contains('"'),
+            "PowerShell -Command snippet must avoid double quotes: {command}"
+        );
+        assert!(command.contains(WINDOWS_POWERSHELL_SHELL_INTEGRATION_COMMAND));
+        assert!(command.contains("'herdr-warm-1-2-3'"));
     }
 
     #[test]

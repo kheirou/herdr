@@ -27,6 +27,7 @@ mod tab_bar_status;
 mod terminal_targets;
 mod terminal_titles;
 mod theme_sync;
+mod warm_shell;
 mod window_title;
 mod worktrees;
 
@@ -106,6 +107,7 @@ pub struct App {
     pub state: AppState,
     pub(crate) pixel_mouse_available: bool,
     pub(crate) terminal_runtimes: crate::terminal::TerminalRuntimeRegistry,
+    pub(crate) warm_shells: warm_shell::WarmShellPool,
     pub event_tx: mpsc::Sender<AppEvent>,
     pub(crate) event_rx: mpsc::Receiver<AppEvent>,
     pub(crate) api_rx: tokio::sync::mpsc::UnboundedReceiver<crate::api::ApiRequestMessage>,
@@ -627,6 +629,7 @@ impl App {
             state,
             pixel_mouse_available: false,
             terminal_runtimes: restored_terminal_runtimes,
+            warm_shells: warm_shell::WarmShellPool::new(policy.persist_session),
             event_tx,
             event_rx,
             last_git_remote_status_refresh: Instant::now() - GIT_REMOTE_STATUS_REFRESH_INTERVAL,
@@ -973,6 +976,10 @@ impl App {
             }
         }
 
+        let previous_default_shell = self.state.default_shell.clone();
+        let previous_shell_mode = self.state.shell_mode;
+        let previous_scrollback_limit_bytes = self.state.pane_scrollback_limit_bytes;
+
         if !invalid_section("advanced") {
             self.state.pane_scrollback_limit_bytes = config.advanced.scrollback_limit_bytes;
         }
@@ -1012,6 +1019,13 @@ impl App {
             self.state.default_shell = config.terminal.default_shell.clone();
             self.state.shell_mode = config.terminal.shell_mode;
             self.state.new_terminal_cwd = config.terminal.new_cwd.clone();
+        }
+
+        if self.state.default_shell != previous_default_shell
+            || self.state.shell_mode != previous_shell_mode
+            || self.state.pane_scrollback_limit_bytes != previous_scrollback_limit_bytes
+        {
+            self.warm_shells.invalidate();
         }
 
         if !invalid_section("worktrees") {

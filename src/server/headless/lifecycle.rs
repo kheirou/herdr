@@ -351,6 +351,9 @@ impl HeadlessServer {
         // Reject only the requests already queued when shutdown reached cleanup.
         self.reject_queued_api_requests_for_shutdown();
 
+        // Shut down any standby warm shell so no child process lingers after server exit.
+        self.app.shutdown_warm_shells();
+
         // Close all client connections.
         let staged_files = self
             .clients

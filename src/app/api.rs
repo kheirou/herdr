@@ -208,6 +208,9 @@ impl App {
 
         let mut worktree_restore_updates = Vec::new();
         if let AppEvent::PaneDied { pane_id, .. } = &ev {
+            if self.warm_shells.handle_pane_died(*pane_id) {
+                return Vec::new();
+            }
             if self
                 .state
                 .popup_pane
